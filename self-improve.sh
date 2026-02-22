@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # self-improve.sh — Reactive + proactive self-improvement for m2 and the M2O fleet
+# Integrates with m2-memory (Qdrant + BGE-M3) for semantic recall across sessions
+#
 # Usage: self-improve.sh <command> [args]
+#   learn <desc> [--correction|--failure|--insight] [--fix <fix>]
+#   recall <query>       — semantic search of past learnings
+#   review               — synthesize learnings → AMENDMENT_DRAFT.md
+#   fleet-review         — aggregate fleet learnings → playbook PR draft
+#   status               — pending count + recent entries
 
 set -euo pipefail
 
@@ -8,11 +15,31 @@ WORKSPACE="${WORKSPACE:-/home/developer/.openclaw/workspace}"
 LEARNINGS_FILE="$WORKSPACE/memory/learnings.md"
 AMENDMENT_DRAFT="$WORKSPACE/docs/AMENDMENT_DRAFT.md"
 PLAYBOOK_REPO="$WORKSPACE/projects/fleet-playbook"
-SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MEMORY_SH="${MEMORY_SH:-$HOME/.openclaw/skills/m2-memory/memory.sh}"
+AGENT_ID="${AGENT_ID:-m2}"
 
 # ─── helpers ────────────────────────────────────────────────────────────────
 
-ts() { date -u '+%Y-%m-%d %H:%M UTC'; }
+ts()    { date -u '+%Y-%m-%d %H:%M UTC'; }
+date_s(){ date -u '+%Y-%m-%d'; }
+
+has_memory() { [ -f "$MEMORY_SH" ]; }
+
+memory_store() {
+    local content="$1"; shift
+    if has_memory; then
+        "$MEMORY_SH" store "$content" "$@" 2>/dev/null || true
+    fi
+}
+
+memory_search() {
+    local query="$1"; shift
+    if has_memory; then
+        "$MEMORY_SH" search "$query" "$@" 2>/dev/null || echo "(memory unavailable)"
+    else
+        echo "(m2-memory not installed)"
+    fi
+}
 
 ensure_learnings_file() {
     if [ ! -f "$LEARNINGS_FILE" ]; then
@@ -21,9 +48,10 @@ ensure_learnings_file() {
 # Learnings Log
 
 Captured corrections, failures, and insights. Reviewed weekly → amendments proposed.
+Also stored in vector memory (Qdrant) for semantic recall across sessions.
 
-| Date | Type | Learning | Proposed Fix | Applied |
-|------|------|----------|--------------|---------|
+| Date | Type | Agent | Learning | Proposed Fix | Applied |
+|------|------|-------|----------|--------------|---------|
 HEADER
     fi
 }
@@ -40,128 +68,245 @@ cmd_learn() {
         case "$1" in
             --correction) type="correction" ;;
             --failure)    type="failure" ;;
-            --fix)        shift; proposed_fix="$1" ;;
+            --insight)    type="insight" ;;
+            --fix)        shift; proposed_fix="${1:-}" ;;
         esac
-        shift
+        shift || true
     done
 
     if [ -z "$msg" ]; then
-        echo "Usage: self-improve.sh learn <description> [--correction|--failure] [--fix <proposed-fix>]"
+        echo "Usage: self-improve.sh learn <description> [--correction|--failure|--insight] [--fix <proposed-fix>]"
         exit 1
     fi
 
     ensure_learnings_file
-    echo "| $(ts) | $type | $msg | $proposed_fix | ☐ |" >> "$LEARNINGS_FILE"
+
+    # 1. Append to markdown log (persistent, grep-able)
+    echo "| $(ts) | $type | $AGENT_ID | $msg | $proposed_fix | ☐ |" >> "$LEARNINGS_FILE"
+
+    # 2. Store in vector memory (semantic, cross-session recall)
+    local memory_content="[$type] $msg"
+    [ "$proposed_fix" != "-" ] && memory_content+=" → Fix: $proposed_fix"
+
+    local importance=0.7
+    [ "$type" = "failure" ]    && importance=0.85
+    [ "$type" = "correction" ] && importance=0.90
+
+    memory_store "$memory_content" \
+        --importance "$importance" \
+        --entities "learning,$type,self-improve,$AGENT_ID" \
+        --memory-type semantic 2>/dev/null || true
+
     echo "✅ Captured ($type): $msg"
+    [ "$proposed_fix" != "-" ] && echo "   Fix: $proposed_fix"
+    has_memory && echo "   Stored in vector memory (importance: $importance)"
+}
+
+cmd_recall() {
+    local query="${1:-corrections failures lessons}"
+    echo "🔍 Semantic recall: \"$query\""
+    echo ""
+    memory_search "$query" \
+        --limit 10 \
+        --routing-strategy standard \
+        --filter-entities "learning" 2>/dev/null \
+    || grep -i "${query// /\\|}" "$LEARNINGS_FILE" 2>/dev/null \
+    || echo "No results found"
 }
 
 cmd_review() {
     ensure_learnings_file
 
-    # Count unreviewed learnings
     local count
     count=$(grep -c '☐' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
 
     if [ "$count" -eq 0 ]; then
-        echo "No unreviewed learnings. All caught up."
+        echo "No unreviewed learnings. All caught up ✓"
         return 0
     fi
 
-    echo "📋 Reviewing $count learnings → drafting amendments..."
+    echo "📋 Reviewing $count unreviewed learnings..."
 
-    # Extract learnings for LLM synthesis
-    local learnings
-    learnings=$(grep '☐' "$LEARNINGS_FILE" 2>/dev/null || echo "")
+    # Pull semantic context from vector memory for richer synthesis
+    local mem_context=""
+    if has_memory; then
+        echo "🧠 Querying vector memory for related patterns..."
+        mem_context=$(memory_search "recurring failures corrections agent improvements" \
+            --limit 15 \
+            --routing-strategy deep \
+            --filter-entities "learning" 2>/dev/null || echo "")
+    fi
+
+    local pending_entries
+    pending_entries=$(grep '☐' "$LEARNINGS_FILE" 2>/dev/null || echo "")
 
     mkdir -p "$(dirname "$AMENDMENT_DRAFT")"
     cat > "$AMENDMENT_DRAFT" << DRAFT
 # Amendment Draft — $(ts)
-
-Generated by self-improve.sh review. Review and apply or gate on master approval.
-
-## Source learnings ($count items)
-
-$learnings
-
-## Proposed amendments
-
-> TODO: Synthesize learnings above into concrete amendments.
-> For each: specify TARGET (AGENTS.md / SOUL.md / skill / playbook section)
-> and whether LOW-RISK (apply directly) or HIGH-RISK (PR + master approval).
-
-### Corrections → Rule updates (AGENTS.md or skill)
-
-### Failure patterns → Defensive fixes (scripts / Dockerfiles)
-
-### Insights → Process improvements (HEARTBEAT.md / PLAYBOOK)
+Generated by: self-improve.sh review ($AGENT_ID)
+Unreviewed learnings: $count
 
 ---
-*After review: mark applied items in learnings.md (☐ → ✅) and delete this draft.*
+
+## Pending Learnings
+
+$pending_entries
+
+---
+
+## Semantic Context (from vector memory)
+
+$mem_context
+
+---
+
+## Proposed Amendments
+
+Review the learnings and memory context above. For each actionable pattern:
+
+### 🔴 Failures → Defensive fixes
+> Target: scripts / Dockerfiles / entrypoint.sh / spawn-machine.sh
+> Risk: LOW — apply directly
+
+- [ ] TODO: list specific script fixes
+
+### 🟡 Corrections → Rule updates
+> Target: AGENTS.md / SOUL.md / SKILL.md files
+> Risk: LOW for wording, HIGH for behavior changes
+
+- [ ] TODO: list rule/doc changes
+
+### 🟢 Insights → Process improvements
+> Target: HEARTBEAT.md / Playbook sections
+> Risk: LOW — usually additive
+
+- [ ] TODO: list process additions
+
+---
+
+## Apply checklist
+- [ ] Apply LOW-risk changes directly + commit
+- [ ] Open PR for HIGH-risk (tag master via Telegram)
+- [ ] Mark learnings as applied (☐ → ✅) in learnings.md
+- [ ] Delete this draft
+- [ ] Update memory/heartbeat-state.json → lastSelfReview
+
+*Generated $(ts)*
 DRAFT
 
-    echo "📝 Draft written to: $AMENDMENT_DRAFT"
-    echo "Next step: read the draft, apply changes, mark learnings as applied."
+    echo "📝 Draft: $AMENDMENT_DRAFT"
+    echo ""
+    echo "Next: read draft → apply changes → mark ☐ as ✅"
 }
 
 cmd_fleet_review() {
-    echo "🌐 Fleet group review..."
+    echo "🌐 Fleet group review — $(ts)"
 
-    # Pull learnings from all agents via m2o bind mounts
-    local fleet_learnings=""
+    local fleet_section=""
+    local agent_count=0
+
+    # Collect from each agent's bind mount
     for agent_home in /opt/m2o/*/home; do
+        [ -d "$agent_home" ] || continue
         local agent_name
         agent_name=$(basename "$(dirname "$agent_home")")
         local agent_learnings="$agent_home/home/developer/.openclaw/workspace/memory/learnings.md"
+        agent_count=$((agent_count + 1))
+
         if [ -f "$agent_learnings" ]; then
             local unreviewed
             unreviewed=$(grep -c '☐' "$agent_learnings" 2>/dev/null || echo 0)
-            fleet_learnings+="### $agent_name ($unreviewed unreviewed)\n"
-            fleet_learnings+="$(grep '☐' "$agent_learnings" 2>/dev/null | head -5)\n\n"
+            fleet_section+="### $agent_name ($unreviewed pending)\n"
+            if [ "$unreviewed" -gt 0 ]; then
+                fleet_section+="$(grep '☐' "$agent_learnings" | head -5)\n"
+            else
+                fleet_section+="*All applied*\n"
+            fi
+            fleet_section+="\n"
         else
-            fleet_learnings+="### $agent_name — no learnings file yet\n\n"
+            fleet_section+="### $agent_name — no learnings.md yet\n\n"
         fi
     done
 
-    # Add m2's own
-    local m2_unreviewed
-    m2_unreviewed=$(grep -c '☐' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
-    
+    # m2's own learnings
+    ensure_learnings_file
+    local m2_pending
+    m2_pending=$(grep -c '☐' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
+
+    # Cross-agent semantic patterns from shared memory
+    local cross_patterns=""
+    if has_memory; then
+        echo "🧠 Searching for cross-agent patterns in vector memory..."
+        cross_patterns=$(memory_search \
+            "fleet agent recurring problems infrastructure patterns" \
+            --limit 20 \
+            --routing-strategy synthesis \
+            --filter-entities "learning,failure" 2>/dev/null || echo "(unavailable)")
+    fi
+
     local out="$WORKSPACE/docs/FLEET_AMENDMENT_DRAFT.md"
     mkdir -p "$(dirname "$out")"
     cat > "$out" << DRAFT
 # Fleet Amendment Draft — $(ts)
-
-Aggregate of all agent learnings for group playbook review.
-
-## m2 (orchestrator) — $m2_unreviewed unreviewed
-$(grep '☐' "$LEARNINGS_FILE" 2>/dev/null || echo "none")
-
-## Fleet agents
-$fleet_learnings
-
-## Proposed playbook amendments
-
-> Review items above. For each pattern that recurs across agents:
-> 1. Add to the relevant §section of the Fleet Playbook
-> 2. Commit to machine-machine/fleet-playbook via amendment branch
-> 3. Tag master for approval if high-risk
+Scope: $agent_count fleet agents + m2 orchestrator
+Generated by: self-improve.sh fleet-review
 
 ---
-*Monthly cadence. Archive this file after applying.*
+
+## m2 (orchestrator) — $m2_pending pending
+
+$(grep '☐' "$LEARNINGS_FILE" 2>/dev/null || echo "*none*")
+
+---
+
+## Fleet Agents
+
+$fleet_section
+
+---
+
+## Cross-Agent Patterns (vector memory synthesis)
+
+$cross_patterns
+
+---
+
+## Proposed Playbook Amendments
+
+For each pattern appearing in 2+ agents:
+
+### § Additions / Corrections
+- [ ] TODO
+
+### § Deprecations
+- [ ] TODO
+
+### New Skills Needed
+- [ ] TODO
+
+---
+
+## Process
+1. Review patterns above
+2. Edit machine-machine/fleet-playbook → create branch amendment/$(date_s)
+3. Open PR → notify master (inline approval button)
+4. On merge → propagate to all agent AGENTS.md via spawn-machine update
+
+*$(ts)*
 DRAFT
 
-    echo "📋 Fleet review draft: $out"
+    echo "📋 Fleet draft: $out"
 
-    # If fleet-playbook repo exists, create amendment branch
+    # Create amendment branch in fleet-playbook if repo exists
     if [ -d "$PLAYBOOK_REPO/.git" ]; then
-        local branch="amendment/$(date -u +%Y-%m)"
+        local branch="amendment/$(date_s)"
         cd "$PLAYBOOK_REPO"
         git checkout -b "$branch" 2>/dev/null || git checkout "$branch"
-        cp "$out" "$PLAYBOOK_REPO/pending-amendment-$(date -u +%Y%m%d).md"
-        git add -A && git commit -m "fleet-review: pending amendments $(date -u +%Y-%m-%d)" || true
-        echo "🌿 Branch: $branch — push + open PR when ready"
+        cp "$out" "$PLAYBOOK_REPO/pending-$(date_s).md"
+        git add -A && git commit -m "fleet-review: $(date_s) — $m2_pending m2 + fleet pending" || true
+        echo "🌿 Branch ready: $branch"
     else
-        echo "ℹ️  fleet-playbook repo not found at $PLAYBOOK_REPO — skipping PR step"
+        echo "ℹ️  fleet-playbook not at $PLAYBOOK_REPO — draft saved locally only"
     fi
 }
 
@@ -171,10 +316,17 @@ cmd_status() {
     total=$(grep -c '|' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
     pending=$(grep -c '☐' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
     applied=$(grep -c '✅' "$LEARNINGS_FILE" 2>/dev/null || echo 0)
-    echo "📊 Learnings: $total total | $pending pending | $applied applied"
+    echo "📊 $AGENT_ID learnings: $total total | $pending pending review | $applied applied"
+
+    if has_memory; then
+        local mem_count
+        mem_count=$("$MEMORY_SH" count --filter-entities "learning" 2>/dev/null || echo "?")
+        echo "🧠 Vector memory: $mem_count learning entries in Qdrant"
+    fi
+
     if [ "$pending" -gt 0 ]; then
         echo ""
-        echo "Pending:"
+        echo "Recent pending:"
         grep '☐' "$LEARNINGS_FILE" | tail -5
     fi
 }
@@ -186,15 +338,17 @@ shift || true
 
 case "$CMD" in
     learn)        cmd_learn "$@" ;;
+    recall)       cmd_recall "$@" ;;
     review)       cmd_review ;;
     fleet-review) cmd_fleet_review ;;
     status)       cmd_status ;;
     *)
-        echo "Usage: self-improve.sh <learn|review|fleet-review|status>"
-        echo "  learn <desc> [--correction|--failure] [--fix <fix>]"
-        echo "  review          — synthesize learnings, draft amendments"
-        echo "  fleet-review    — aggregate fleet learnings, draft playbook PR"
-        echo "  status          — show pending learnings count"
+        echo "Usage: self-improve.sh <command>"
+        echo "  learn <desc> [--correction|--failure|--insight] [--fix <fix>]"
+        echo "  recall <query>    — semantic search of past learnings via m2-memory"
+        echo "  review            — synthesize + draft amendments (AMENDMENT_DRAFT.md)"
+        echo "  fleet-review      — aggregate fleet → draft playbook PR"
+        echo "  status            — pending count + vector memory stats"
         exit 1
         ;;
 esac
